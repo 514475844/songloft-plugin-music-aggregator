@@ -1,0 +1,26 @@
+{
+  "$schema": "https://raw.githubusercontent.com/songloft-org/plugin-toolchain/main/schemas/plugin.schema.json",
+  "name": "聚合音源",
+  "version": "2026.12.16.1",
+  "description": "一个搜索框同时搜多家网站音源，试听与下载分离，站点规则可在设置里随时更新。歌名歌手来自语音点歌或手工输入。",
+  "author": "514475844",
+  "license": "Apache-2.0",
+  "icon": "icon.c81a7415.svg",
+  "entryPath": "music-aggregator",
+  "main": "main.jsc",
+  "minHostVersion": "2.0.0",
+  "permissions": [
+    "storage",
+    "command",
+    "fs",
+    "playlists.read",
+    "songs.read",
+    "songs.write",
+    "inter-plugin"
+  ],
+  "homepage": "https://github.com/514475844/songloft-plugin-music-aggregator",
+  "updateUrl": "https://github.com/514475844/songloft-plugin-music-aggregator/main/plugin.json",
+  "download_url": "https://github.com/514475844/songloft-plugin-music-aggregator/releases/download/v2026.12.16.1/music-aggregator.jsplugin.zip",
+  "entryHash": "f205debc9ba66681de409bfb8bfc18515a6d92b4fa2214b8e4e30dc742f7c685",
+  "zipHash": "978683417cb1c347b07e1c1e6a27f2aca8e1a054a0c50ab6e8e84d052065afba"
+}

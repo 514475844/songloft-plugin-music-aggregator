@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>聚合音源</title>
+<link rel="stylesheet" href="static/css/style.css">
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>聚合音源</h1>
+    <div class="tabs">
+      <button class="tab active" data-tab="search">搜歌</button>
+      <button class="tab" data-tab="sites">站点</button>
+      <button class="tab" data-tab="settings">设置</button>
+    </div>
+  </header>
+
+  <section id="tab-search" class="tabpage">
+    <div class="searchrow">
+      <select id="site-select" title="选择搜索站点"></select>
+      <input id="q" type="text" placeholder="输入歌名 / 歌手">
+      <button id="btn-search">搜索</button>
+    </div>
+    <div id="meta" class="meta"></div>
+    <div id="list" class="list"></div>
+  </section>
+
+  <section id="tab-sites" class="tabpage" style="display:none">
+    <p class="hint">站点随时可能失效，在这里改网址、停用或新增。保存后立即生效，不用重装插件。</p>
+    <div id="site-list" class="sitelist"></div>
+    <div class="site-add">
+      <button id="btn-addsite">+ 新增站点</button>
+      <button id="btn-resetsites" class="ghost">恢复默认12站</button>
+      <button id="btn-savesites" class="primary">保存站点</button>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="tabpage" style="display:none">
+    <p class="hint">下载的文件会落到音乐库下的这个目录，文件名按命名顺序生成。</p>
+    <label class="field">下载子目录（支持 {artist} {title} {album}）
+      <input id="set-dir" type="text">
+    </label>
+    <label class="field">命名顺序
+      <select id="set-order">
+        <option value="artist-title">歌手 - 歌名</option>
+        <option value="title-artist">歌名 - 歌手</option>
+      </select>
+    </label>
+    <label class="check"><input id="set-meta" type="checkbox"> 写入歌曲标签</label>
+    <label class="check"><input id="set-mp3" type="checkbox"> 统一转 MP3（320k）</label>
+    <div class="site-add"><button id="btn-savesettings" class="primary">保存设置</button></div>
+  </section>
+</div>
+
+<div id="toast" class="toast"></div>
+<audio id="player" style="display:none"></audio>
+<script src="static/js/app.js"></script>
+</body>
+</html>
