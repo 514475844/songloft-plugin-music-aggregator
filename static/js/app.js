@@ -132,7 +132,18 @@
   function download(song, btn) {
     btn.disabled = true; var old = btn.textContent; btn.textContent = '下载中…';
     api('/api/download', { method: 'POST', body: { song: song }, long: true }).then(function (r) {
-      toast(r.count > 0 ? ('已加入曲库并下载 ' + r.count + ' 首') : ('下载完成，可能已存在'));
+      var done = r.count || 0;
+      var failed = Array.isArray(r.failed) ? r.failed : [];
+      if (failed.length) {
+        var reason = failed[0] && failed[0].error ? String(failed[0].error).slice(0, 80) : '未知错误';
+        toast(done > 0
+          ? ('已下载 ' + done + ' 首，失败 ' + failed.length + ' 首：' + reason)
+          : ('下载失败：' + reason));
+      } else if (done > 0) {
+        toast('已加入曲库并下载 ' + done + ' 首');
+      } else {
+        toast('下载完成，可能已存在');
+      }
     }).catch(function (e) { toast('下载失败：' + e.message); })
       .then(function () { btn.disabled = false; btn.textContent = old; });
   }

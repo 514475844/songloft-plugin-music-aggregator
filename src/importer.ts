@@ -41,6 +41,7 @@ export async function downloadOne(song: AggSong, audioUrl: string): Promise<Impo
   const failed: ImportResult['failed'] = [];
   const songIds: number[] = [];
 
+  let createdId: number | null = null;
   try {
     const resp = await callHostAPI<{ songs?: { id: number }[] }>('POST', '/api/v1/songs/remote', [
       {
@@ -55,8 +56,7 @@ export async function downloadOne(song: AggSong, audioUrl: string): Promise<Impo
     ]);
     const created = resp?.songs || [];
     if (!created.length) throw new Error('宿主未创建歌曲记录');
-    const sid = created[0].id;
-    songIds.push(sid);
+    createdId = created[0].id;
 
     const dlOpts: Parameters<typeof songloft.songs.download>[1] = {
       path_template: templateForOrder(settings.name_order, settings.download_dir),
@@ -66,12 +66,20 @@ export async function downloadOne(song: AggSong, audioUrl: string): Promise<Impo
       dlOpts.format = 'mp3';
       dlOpts.quality = '320';
     }
-    const dl = await songloft.songs.download(sid, dlOpts);
+    const dl = await songloft.songs.download(createdId, dlOpts);
     if (dl.error || dl.status === 'error' || dl.status === 'failed') {
       throw new Error(dl.error || dl.status || '下载失败');
     }
+    // 只有下载真正成功才计入结果，并保留这条曲库记录
+    songIds.push(createdId);
   } catch (e: any) {
     failed.push({ title: song.title, error: e?.message || String(e) });
+    if (createdId != null) {
+      // 下载失败时回滚刚建的远程歌曲记录，避免曲库里留下下不下来的歌
+      try {
+        await callHostAPI('DELETE', `/api/v1/songs/${createdId}`);
+      } catch { /* 回滚尽力而为，失败明细已返回给前端 */ }
+    }
   }
 
   return { songIds, count: songIds.length, failed };

@@ -1,6 +1,6 @@
 {
   "name": "songloft-plugin-music-aggregator",
-  "version": "2026.12.16.1",
+  "version": "2026.12.25.1",
   "description": "聚合音源插件：一个搜索框同时搜多家网站，试听与下载分离，站点规则可随时更新",
   "private": true,
   "scripts": {

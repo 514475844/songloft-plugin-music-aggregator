@@ -112,6 +112,31 @@ function searchHtml(html: string, site: Site): AggSong[] {
   return out;
 }
 
+const AUDIO_URL_RE = new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i');
+
+/** 从 JSON 详情里找音频直链（含嵌套对象/数组），排除封面等非音频地址 */
+function pickAudioUrl(value: unknown, depth = 0): string | null {
+  if (depth > 6) return null;
+  if (typeof value === 'string') {
+    const s = value.trim();
+    return s && AUDIO_URL_RE.test(s) ? s : null;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = pickAudioUrl(item, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (value && typeof value === 'object') {
+    for (const item of Object.values(value)) {
+      const found = pickAudioUrl(item, depth + 1);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
 /** JSON 类站点（铜钟）：按 jsonPath 取数组，按字段映射取值 */
 function searchJson(json: any, site: Site): AggSong[] {
   let arr: any = json;
@@ -247,7 +272,16 @@ export async function resolvePlayUrl(song: AggSong): Promise<string> {
   if (new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i').test(song.url)) return song.url;
   const site = (await getSites()).find(s => s.id === song.siteId);
   if (!site || site.kind === 'web') return song.url;
-  if (site.kind === 'json') return song.url; // 铜钟详情 API 返回 JSON，另处理
+  if (site.kind === 'json') {
+    // JSON 类站点：搜索给的是详情 API（如 /api/song/{id}），需再取一次详情解析真实音频地址
+    const body = await http(song.url);
+    if (!body) return song.url;
+    let json: unknown;
+    try { json = JSON.parse(body); } catch { return song.url; }
+    const preferred = site.jsonFields?.url ? pick(json, site.jsonFields.url) : '';
+    const found = pickAudioUrl(preferred) || pickAudioUrl(json);
+    return found ? (absUrl(site.home, found) || song.url) : song.url;
+  }
   const html = await http(song.url);
   if (!html) return song.url;
   const directRe = new RegExp(
