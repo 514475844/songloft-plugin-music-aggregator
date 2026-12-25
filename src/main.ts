@@ -38,7 +38,7 @@ router.post('/api/preview', (async (req) => {
     // 解析不出真音频时 resolvePlayUrl 会原样返回详情页 HTML 地址。
     // 不能把它当音频交给前端播放器（点了没反应），要明确报错。
     if (!/\.(mp3|m4a|aac|flac|ape|wav)(\?|$)/i.test(url)) {
-      return jsonResponse({ error: '该站点不提供可直接播放的音频地址，请点「打开网页」到网站试听', url }, 422);
+      return jsonResponse({ error: '该站点暂时解析不到可试听的音频直链（可能站点规则已失效）', url }, 422);
     }
     return jsonResponse({ url });
   } catch (e) {
@@ -54,7 +54,7 @@ router.post('/api/download', (async (req) => {
   try {
     const audioUrl = await resolvePlayUrl(song);
     if (!/\.(mp3|m4a|aac|flac|ape|wav)(\?|$)/i.test(audioUrl)) {
-      return jsonResponse({ error: '该站点不提供可直接下载的音频地址，请点「打开网页」到网站下载' }, 422);
+      return jsonResponse({ error: '该站点暂时解析不到可下载的音频直链（可能站点规则已失效）' }, 422);
     }
     const result = await downloadOne(song, audioUrl);
     return jsonResponse(result);

@@ -68,15 +68,12 @@
   function renderSongs() {
     if (!state.songs.length) { $('list').innerHTML = '<div class="empty">没找到，换个歌名试试</div>'; return; }
     $('list').innerHTML = state.songs.map(function (s, i) {
-      // 只有真音频地址才给试听/下载；详情页/网页入口改成「打开网页」，
-      // 因为这类站要登录或网盘，插件拿不到直链，给按钮也是点了没反应。
-      var isAudio = /\.(mp3|m4a|aac|flac|ape|wav)(\?|$)/i.test(s.url);
-      var acts = isAudio
-        ? '<button class="preview">试听</button><button class="download">下载</button>'
-        : '<button class="openweb ghost">打开网页</button>';
+      // 站点表只保留能试听/下载的站：所有结果都给「试听」「下载」，
+      // 解析不到时接口会返回明确错误；「网页」留作备用入口。
+      var acts = '<button class="preview">试听</button><button class="download">下载</button><button class="openweb ghost">网页</button>';
       return '<div class="row" data-i="' + i + '">' +
         '<div class="info"><div class="title">' + esc(s.title) + '</div>' +
-        '<div class="sub">' + esc(s.artist) + ' · ' + esc(s.siteName) + (isAudio ? '' : ' · 需到网站获取') + '</div></div>' +
+        '<div class="sub">' + esc(s.artist || '未知歌手') + ' · ' + esc(s.siteName) + '</div></div>' +
         '<div class="acts">' + acts + '</div></div>';
     }).join('');
     document.querySelectorAll('#list .row').forEach(function (row) {
@@ -171,9 +168,8 @@
         '<input class="on" type="checkbox" ' + (s.enabled ? 'checked' : '') + ' title="启用">' +
         '<input class="n" value="' + esc(s.name) + '" placeholder="名称">' +
         '<input class="u" value="' + esc(s.search) + '" placeholder="搜索地址，用 {q} 占位">' +
-        '<select class="k"><option value="html"' + (s.kind === 'html' ? ' selected' : '') + '>网页</option>' +
-        '<option value="json"' + (s.kind === 'json' ? ' selected' : '') + '>接口</option>' +
-        '<option value="web"' + (s.kind === 'web' ? ' selected' : '') + '>仅浏览器</option></select>' +
+        '<select class="k"><option value="html"' + (s.kind !== 'json' ? ' selected' : '') + '>网页</option>' +
+        '<option value="json"' + (s.kind === 'json' ? ' selected' : '') + '>接口</option></select>' +
         '<input class="h" value="' + esc(s.home) + '" placeholder="站点首页">' +
         '<button class="del ghost">删</button></div>';
     }).join('');
@@ -198,7 +194,7 @@
     }).catch(function (e) { toast('保存失败：' + e.message); });
   });
   $('btn-resetsites').addEventListener('click', function () {
-    if (!confirm('恢复成默认 12 站？当前改过的站点会被覆盖。')) return;
+    if (!confirm('恢复成默认站点？当前改过的站点会被覆盖。')) return;
     api('/api/sites/reset', { method: 'POST' }).then(function (r) {
       state.sites = r.sites; renderSites(); fillSiteSelect(); toast('已恢复默认');
     }).catch(function (e) { toast('恢复失败：' + e.message); });

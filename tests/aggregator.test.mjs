@@ -21,6 +21,27 @@ async function loadModule(entry) {
 
 const searchMod = await loadModule('src/search.ts');
 const importerMod = await loadModule('src/importer.ts');
+const sitesMod = await loadModule('src/sites.ts');
+
+function mockResponse({ status = 200, body = '', headers = {} } = {}) {
+  const lower = {};
+  for (const [k, v] of Object.entries(headers)) lower[k.toLowerCase()] = v;
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: {
+      get(name) {
+        const v = lower[String(name).toLowerCase()];
+        return Array.isArray(v) ? v.join(', ') : (v ?? null);
+      },
+      getSetCookie() {
+        const v = lower['set-cookie'];
+        return Array.isArray(v) ? v.slice() : (v ? [v] : []);
+      },
+    },
+    async text() { return body; },
+  };
+}
 
 const sites = [{
   id: 'jtest', name: '测试接口站', home: 'https://j.example',

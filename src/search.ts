@@ -1,7 +1,7 @@
 /// <reference types="@songloft/plugin-sdk" />
 
-// 聚合搜索：并发打给所有启用的站点，汇总去重。
-// 解析逻辑翻自 Sweet音乐 WebSites.kt / JsonRuleSource.kt（全站通用正则）。
+// 聚合搜索：单站搜索 + 详情页音频直链解析。
+// 默认只剩实测能试听/下载的站点（5song），解析逻辑保留通用 HTML/JSON 两路。
 
 import { getSites, UA, type Site } from './sites.js';
 
@@ -16,6 +16,14 @@ export interface AggSong {
 }
 
 const AUDIO_EXT = 'mp3|m4a|aac|flac|ape|wav';
+const AUDIO_URL_RE = new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i');
+const isAudioUrl = (u: string) => AUDIO_URL_RE.test(u);
+
+const BASE_HEADERS: Record<string, string> = {
+  'User-Agent': UA,
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+};
 
 function hash(s: string): number {
   let h = 0;
@@ -25,21 +33,21 @@ function hash(s: string): number {
 
 async function http(url: string): Promise<string | null> {
   try {
-    const resp = await fetch(url, { headers: { 'User-Agent': UA } });
+    const resp = await fetch(url, { headers: BASE_HEADERS });
     if (!resp.ok) return null;
     return await resp.text();
   } catch { return null; }
 }
 
-function absUrl(home: string, href: string): string | null {
+function absUrl(base: string, href: string): string | null {
   if (!href) return null;
   if (href.startsWith('http')) return href;
   if (href.startsWith('//')) return 'https:' + href;
   // 服务端 JS 环境的 URL(相对, base) 解析有坑：/dj/xxx 会被拼成 https://dj/xxx（丢域名）。
   // 这里手工拼，稳。
-  const base = home.replace(/\/$/, '');
-  if (href.startsWith('/')) return base + href;
-  return base + '/' + href.replace(/^\.\//, '');
+  const trimmed = base.replace(/\/$/, '');
+  if (href.startsWith('/')) return trimmed + href;
+  return trimmed + '/' + href.replace(/^\.\//, '');
 }
 
 function pick(obj: any, path?: string): any {
@@ -55,17 +63,58 @@ function pick(obj: any, path?: string): any {
   return cur;
 }
 
-function webEntry(site: Site, kw: string): AggSong {
-  return {
-    id: `${site.id}:entry`,
-    title: `在${site.name}搜「${kw}」`,
-    artist: site.name + (site.note ? ' · ' + site.note : ''),
-    album: '',
-    url: site.search.replace('{q}', encodeURIComponent(kw)).replace('{qEnc}', encodeURIComponent(kw)),
-    siteId: site.id,
-    siteName: site.name,
-  };
+/* ------------------------------------------------------------------ *
+ * Cookie 罐
+ * 部分站点（如 5song）播放接口要求先访问首页拿到访客 Cookie，
+ * 没有 Cookie 会直接 403。这里按站点缓存 Cookie，过期/被拒时重取。
+ * ------------------------------------------------------------------ */
+interface CookieEntry { cookies: Record<string, string>; at: number; }
+const cookieJar: Record<string, CookieEntry> = {};
+const COOKIE_TTL_MS = 4 * 60 * 1000; // 5song 的 secure_guest_token 只有 5 分钟
+
+function saveSetCookies(siteId: string, resp: any): void {
+  try {
+    const h = resp?.headers;
+    if (!h) return;
+    let list: string[] = [];
+    if (typeof h.getSetCookie === 'function') list = h.getSetCookie() || [];
+    else if (typeof h.get === 'function') {
+      const one = h.get('set-cookie');
+      if (one) list = [one];
+    }
+    if (!list.length) return;
+    const entry = cookieJar[siteId] || (cookieJar[siteId] = { cookies: {}, at: 0 });
+    for (const line of list) {
+      const first = String(line).split(';')[0].trim();
+      const eq = first.indexOf('=');
+      if (eq > 0) entry.cookies[first.slice(0, eq).trim()] = first.slice(eq + 1).trim();
+    }
+    entry.at = Date.now();
+  } catch { /* 拿不到 Set-Cookie 不影响主流程 */ }
 }
+
+function cookieHeader(siteId: string): string {
+  const entry = cookieJar[siteId];
+  if (!entry) return '';
+  if (Date.now() - entry.at > COOKIE_TTL_MS) return '';
+  return Object.keys(entry.cookies).map(k => `${k}=${entry.cookies[k]}`).join('; ');
+}
+
+async function refreshCookies(site: Site): Promise<void> {
+  delete cookieJar[site.id];
+  if (!site.home) return;
+  try {
+    const resp = await fetch(site.home, { headers: { ...BASE_HEADERS, 'Referer': site.home + '/' } });
+    saveSetCookies(site.id, resp);
+  } catch { /* 取不到就按无 Cookie 继续，让后续请求暴露真实错误 */ }
+}
+
+async function ensureCookies(site: Site): Promise<void> {
+  if (cookieHeader(site.id)) return;
+  await refreshCookies(site);
+}
+
+/* ---------------------------- HTML 解析 ---------------------------- */
 
 /** 通用 HTML 解析：搜索页直接给直链优先，其次列表正则抓详情页 */
 function searchHtml(html: string, site: Site): AggSong[] {
@@ -85,7 +134,7 @@ function searchHtml(html: string, site: Site): AggSong[] {
         .replace(new RegExp(`\\.(${AUDIO_EXT})$`, 'i'), '');
     } catch {}
     out.push({
-      id: `${site.id}:${hash(full)}`, title, artist: site.name, album: '',
+      id: `${site.id}:${hash(full)}`, title, artist: '', album: '',
       url: full, siteId: site.id, siteName: site.name,
     });
   }
@@ -104,15 +153,13 @@ function searchHtml(html: string, site: Site): AggSong[] {
       if (!full || seen.has(full)) continue;
       seen.add(full);
       out.push({
-        id: `${site.id}:p${hash(full)}`, title, artist: site.name, album: '',
+        id: `${site.id}:p${hash(full)}`, title, artist: '', album: '',
         url: full, siteId: site.id, siteName: site.name,
       });
     }
   }
   return out;
 }
-
-const AUDIO_URL_RE = new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i');
 
 /** 从 JSON 详情里找音频直链（含嵌套对象/数组），排除封面等非音频地址 */
 function pickAudioUrl(value: unknown, depth = 0): string | null {
@@ -137,7 +184,7 @@ function pickAudioUrl(value: unknown, depth = 0): string | null {
   return null;
 }
 
-/** JSON 类站点（铜钟）：按 jsonPath 取数组，按字段映射取值 */
+/** JSON 类站点：按 jsonPath 取数组，按字段映射取值 */
 function searchJson(json: any, site: Site): AggSong[] {
   let arr: any = json;
   for (const seg of (site.jsonPath || '').split('.').filter(Boolean)) arr = arr?.[seg];
@@ -150,7 +197,7 @@ function searchJson(json: any, site: Site): AggSong[] {
     const artist = String(pick(item, f.artist) || '').trim();
     const id = String(pick(item, f.id) || hash(title)).trim();
     out.push({
-      id: `${site.id}:${id}`, title, artist: artist || site.name, album: '',
+      id: `${site.id}:${id}`, title, artist, album: '',
       url: `${site.home.replace(/\/$/, '')}/api/song/${id}`,
       siteId: site.id, siteName: site.name,
     });
@@ -169,32 +216,8 @@ function search5song(html: string, site: Site): AggSong[] {
     if (!title) continue;
     out.push({
       id: `${site.id}:${hash(m[1])}`, title,
-      artist: m[3].trim() || site.name, album: '',
+      artist: m[3].trim(), album: '',
       url: absUrl(site.home, m[1]) || '', siteId: site.id, siteName: site.name,
-    });
-  }
-  return out;
-}
-
-/** 1mp3 专用解析：<a href="/mdetail/xxx" class="song-row">…<div class="col-5">歌名</div><div class="col-3">歌手</div> */
-function search1mp3(html: string, site: Site): AggSong[] {
-  const out: AggSong[] = [];
-  // 属性顺序不固定（href/target/title/class），且用 \r\n 换行——用宽松匹配先抓整个 <a class="song-row"> 块
-  const re = /<a\s+([^>]*class="song-row"[^>]*)>([\s\S]*?)<\/a>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(html)) && out.length < 30) {
-    const attrs = m[1];
-    const hrefM = attrs.match(/href="([^"]*\/mdetail\/[^"]*)"/i);
-    if (!hrefM) continue;
-    const body = m[2];
-    const cols = body.match(/<div class="col-(?:5|3)[^"]*"[^>]*>([\s\S]*?)<\/div>/gi) || [];
-    const title = (cols[0] || '').replace(/<[^>]*>/g, '').trim();
-    const artist = (cols[1] || '').replace(/<[^>]*>/g, '').trim();
-    if (!title) continue;
-    out.push({
-      id: `${site.id}:${hash(hrefM[1])}`, title,
-      artist: artist || site.name, album: '',
-      url: absUrl(site.home, hrefM[1]) || '', siteId: site.id, siteName: site.name,
     });
   }
   return out;
@@ -203,21 +226,14 @@ function search1mp3(html: string, site: Site): AggSong[] {
 /** 单站搜索 */
 async function searchSite(site: Site, kw: string): Promise<AggSong[]> {
   if (!site.enabled || !site.search) return [];
-  if (site.kind === 'web') return [webEntry(site, kw)];
   const url = site.search.replace('{q}', encodeURIComponent(kw)).replace('{qEnc}', encodeURIComponent(kw));
   const body = await http(url);
-  if (!body) return [webEntry(site, kw)];
-  let out: AggSong[] = [];
+  if (!body) throw new Error('搜索页打不开');
   if (site.kind === 'json') {
-    try { out = searchJson(JSON.parse(body), site); } catch { return [webEntry(site, kw)]; }
-  } else if (site.id === '5song') {
-    out = search5song(body, site);
-  } else if (site.id === '1mp3') {
-    out = search1mp3(body, site);
-  } else {
-    out = searchHtml(body, site);
+    try { return searchJson(JSON.parse(body), site); } catch { return []; }
   }
-  return out.length ? out : [webEntry(site, kw)];
+  if (site.id === '5song') return search5song(body, site);
+  return searchHtml(body, site);
 }
 
 /** 单站搜索：只搜用户下拉框选中的那个站 */
@@ -232,11 +248,7 @@ export async function searchOne(kw: string, siteId: string): Promise<{ songs: Ag
   } catch {
     failed = [site.name];
   }
-  songs.sort((a, b) => {
-    const ai = new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i').test(a.url) ? 0 : 1;
-    const bi = new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i').test(b.url) ? 0 : 1;
-    return ai - bi;
-  });
+  songs.sort((a, b) => (isAudioUrl(a.url) ? 0 : 1) - (isAudioUrl(b.url) ? 0 : 1));
   return { songs, sites: 1, failed };
 }
 
@@ -259,19 +271,126 @@ export async function searchAll(kw: string): Promise<{ songs: AggSong[]; sites: 
       songs.push(song);
     }
   }
-  songs.sort((a, b) => {
-    const ai = new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i').test(a.url) ? 0 : 1;
-    const bi = new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i').test(b.url) ? 0 : 1;
-    return ai - bi;
-  });
+  songs.sort((a, b) => (isAudioUrl(a.url) ? 0 : 1) - (isAudioUrl(b.url) ? 0 : 1));
   return { songs, sites: enabled.length, failed };
+}
+
+/* ------------------------- 详情页直链解析 ------------------------- */
+
+/** 从详情页 HTML 中提取播放器配置里的候选 URL（APlayer 的 url: '...'、内联 JSON 等） */
+function collectPlayerUrls(html: string, site: Site): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    if (!raw) return;
+    const cleaned = raw.replace(/\\\//g, '/').replace(/&amp;/g, '&').trim();
+    const full = absUrl(site.home, cleaned);
+    if (!full || seen.has(full)) return;
+    seen.add(full);
+    out.push(full);
+  };
+  let m: RegExpExecArray | null;
+  // APlayer: audio: { url: '/play/playmusic.php?id=123' }
+  const cfgRe = /\burl\s*:\s*(['"])([^'"]+)\1/gi;
+  while ((m = cfgRe.exec(html))) push(m[2]);
+  // 内联 JSON："url":"..." / "play_url":"..."
+  const jsonRe = /"(?:url|play_url|playUrl|music_url|audio_url)"\s*:\s*"([^"]+)"/gi;
+  while ((m = jsonRe.exec(html))) push(m[1]);
+  return out;
+}
+
+/** 跟随 3xx 跳转直到拿到音频直链（部分站点的 .php 播放接口会 302 到 CDN mp3） */
+async function followToAudio(site: Site, startUrl: string, referer: string): Promise<string | null> {
+  let cur = startUrl;
+  let refreshed = false;
+  for (let hop = 0; hop < 4; hop++) {
+    if (isAudioUrl(cur)) return cur;
+    await ensureCookies(site);
+    const headers: Record<string, string> = {
+      ...BASE_HEADERS,
+      'Referer': referer,
+      // 插件运行时支持该控制头：不自动跟 302，方便拿到 Location 本身当直链
+      'X-Fetch-No-Redirect': '1',
+    };
+    const ck = cookieHeader(site.id);
+    if (ck) headers['Cookie'] = ck;
+    let resp: any;
+    try {
+      resp = await fetch(cur, { headers });
+    } catch {
+      return null;
+    }
+    saveSetCookies(site.id, resp);
+
+    // Cookie 失效被拒：重取一次首页 Cookie 再试
+    if ((resp.status === 401 || resp.status === 403) && !refreshed) {
+      refreshed = true;
+      await refreshCookies(site);
+      continue;
+    }
+
+    const loc = typeof resp.headers?.get === 'function' ? resp.headers.get('location') : '';
+    if (resp.status >= 300 && resp.status < 400 && loc) {
+      cur = absUrl(cur, loc) || loc;
+      continue;
+    }
+
+    // 没有跳转时，若响应本身就是音频流，当前地址就是直链
+    const ct = typeof resp.headers?.get === 'function' ? (resp.headers.get('content-type') || '') : '';
+    if (resp.status >= 200 && resp.status < 300 && /audio\/|octet-stream/i.test(ct)) return cur;
+    return null;
+  }
+  return isAudioUrl(cur) ? cur : null;
+}
+
+/** 解析详情页 HTML：先找播放器配置里的 url，再退回页面里的音频直链 */
+async function resolveHtmlPlayUrl(site: Site, song: AggSong): Promise<string> {
+  let referer = site.home.replace(/\/$/, '') + '/';
+  let html = '';
+  try {
+    await ensureCookies(site);
+    const headers: Record<string, string> = { ...BASE_HEADERS, 'Referer': referer };
+    const ck = cookieHeader(site.id);
+    if (ck) headers['Cookie'] = ck;
+    let resp: any = await fetch(song.url, { headers });
+    saveSetCookies(site.id, resp);
+    if (!resp.ok) {
+      // 详情页可能需要 Cookie，刷新后重试一次
+      await refreshCookies(site);
+      headers['Cookie'] = cookieHeader(site.id);
+      resp = await fetch(song.url, { headers });
+      saveSetCookies(site.id, resp);
+    }
+    if (!resp.ok) return song.url;
+    html = await resp.text();
+    referer = song.url;
+  } catch {
+    return song.url;
+  }
+
+  // 1) 播放器配置里的候选地址（APlayer 的 url: '/play/playmusic.php?id=xxx' 等）
+  for (const candidate of collectPlayerUrls(html, site)) {
+    if (isAudioUrl(candidate)) return candidate;
+    const resolved = await followToAudio(site, candidate, referer);
+    if (resolved) return resolved;
+  }
+
+  // 2) 页面里直接出现的音频直链
+  const directRe = new RegExp(
+    `(?:href|src|url)\\s*=\\s*["']([^"']+\\.(${AUDIO_EXT})(?:\\?[^"']*)?)["']`, 'i');
+  const m = directRe.exec(html);
+  if (m) {
+    const full = absUrl(site.home, m[1]);
+    if (full) return full;
+  }
+  return song.url;
 }
 
 /** 从详情页解析真实音频直链（试听/下载前调用）；已是直链则原样返回 */
 export async function resolvePlayUrl(song: AggSong): Promise<string> {
-  if (new RegExp(`\\.(${AUDIO_EXT})(\\?|$)`, 'i').test(song.url)) return song.url;
+  if (isAudioUrl(song.url)) return song.url;
   const site = (await getSites()).find(s => s.id === song.siteId);
-  if (!site || site.kind === 'web') return song.url;
+  if (!site) return song.url;
   if (site.kind === 'json') {
     // JSON 类站点：搜索给的是详情 API（如 /api/song/{id}），需再取一次详情解析真实音频地址
     const body = await http(song.url);
@@ -282,10 +401,5 @@ export async function resolvePlayUrl(song: AggSong): Promise<string> {
     const found = pickAudioUrl(preferred) || pickAudioUrl(json);
     return found ? (absUrl(site.home, found) || song.url) : song.url;
   }
-  const html = await http(song.url);
-  if (!html) return song.url;
-  const directRe = new RegExp(
-    `(?:href|src|url)\\s*=\\s*["']([^"']+\\.(${AUDIO_EXT})(?:\\?[^"']*)?)["']`, 'i');
-  const m = directRe.exec(html);
-  return m ? (absUrl(site.home, m[1]) || song.url) : song.url;
+  return resolveHtmlPlayUrl(site, song);
 }
