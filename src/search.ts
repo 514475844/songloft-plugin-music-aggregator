@@ -1,7 +1,7 @@
 /// <reference types="@songloft/plugin-sdk" />
 
 // 聚合搜索：单站搜索 + 详情页音频直链解析。
-// 默认只剩实测能试听/下载的站点（5song），解析逻辑保留通用 HTML/JSON 两路。
+// 默认站：5song / gequhai（歌曲海）/ fangpiw（放屁网）/ gequbao（歌曲宝），均已实测可试听+下载。
 
 import { getSites, UA, type Site } from './sites.js';
 
@@ -223,6 +223,68 @@ function search5song(html: string, site: Site): AggSong[] {
   return out;
 }
 
+/** 去标签 + 常见 HTML 实体解码，压缩空白 */
+function stripTags(s: string): string {
+  return String(s || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** 歌曲海：<a href="/play/326" class="...">晴天</a></td><td style="color:#666...">周杰伦</td> */
+function searchGequhai(html: string, site: Site): AggSong[] {
+  const out: AggSong[] = [];
+  const seen = new Set<string>();
+  const re = /<a\s+href="(\/play\/\d+)"[^>]*>\s*([^<]+?)\s*<\/a>\s*<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && out.length < 30) {
+    const href = m[1];
+    const title = stripTags(m[2]);
+    if (!title || seen.has(href)) continue;
+    seen.add(href);
+    out.push({
+      id: `${site.id}:${hash(href)}`, title,
+      artist: stripTags(m[3]), album: '',
+      url: absUrl(site.home, href) || '', siteId: site.id, siteName: site.name,
+    });
+  }
+  return out;
+}
+
+/**
+ * 放屁网 / 歌曲宝（同一套模板）：
+ * <a href="/music/402856" ...><span class="text-primary ...">晴天</span>
+ * ...<small class="text-jade ...">周杰伦</small></a>
+ */
+function searchFpTemplate(html: string, site: Site): AggSong[] {
+  const out: AggSong[] = [];
+  const seen = new Set<string>();
+  const re = /<a\s+href="(\/music\/\d+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && out.length < 30) {
+    const href = m[1];
+    if (seen.has(href)) continue;
+    const inner = m[2];
+    const tm = /<span[^>]*class="[^"]*text-primary[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(inner);
+    const am = /<small[^>]*class="[^"]*text-jade[^"]*"[^>]*>([\s\S]*?)<\/small>/i.exec(inner);
+    const title = tm ? stripTags(tm[1]) : '';
+    if (!title) continue; // 「播放&下载」按钮是同一地址的重复入口，跳过
+    seen.add(href);
+    out.push({
+      id: `${site.id}:${hash(href)}`, title,
+      artist: am ? stripTags(am[1]) : '', album: '',
+      url: absUrl(site.home, href) || '', siteId: site.id, siteName: site.name,
+    });
+  }
+  return out;
+}
+
 /** 单站搜索 */
 async function searchSite(site: Site, kw: string): Promise<AggSong[]> {
   if (!site.enabled || !site.search) return [];
@@ -233,6 +295,8 @@ async function searchSite(site: Site, kw: string): Promise<AggSong[]> {
     try { return searchJson(JSON.parse(body), site); } catch { return []; }
   }
   if (site.id === '5song') return search5song(body, site);
+  if (site.id === 'gequhai') return searchGequhai(body, site);
+  if (site.id === 'fangpiw' || site.id === 'gequbao') return searchFpTemplate(body, site);
   return searchHtml(body, site);
 }
 
@@ -299,31 +363,63 @@ function collectPlayerUrls(html: string, site: Site): string[] {
   return out;
 }
 
+function hostOf(u: string): string {
+  const m = /^https?:\/\/([^\/?#]+)/i.exec(String(u || ''));
+  return m ? m[1].toLowerCase() : '';
+}
+
+/** 带上 Cookie 罐里的 Cookie（只有与站点同域时才附加，避免把站点登录态发给 CDN） */
+function withCookie(site: Site, extra: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...BASE_HEADERS, ...extra };
+  const ck = cookieHeader(site.id);
+  if (ck) headers['Cookie'] = ck;
+  return headers;
+}
+
+/** 发 x-www-form-urlencoded POST 并解析 JSON；失败返回 null */
+async function postForm(url: string | null, form: Record<string, string>, headers: Record<string, string>): Promise<any | null> {
+  if (!url) return null;
+  const body = Object.keys(form).map(k => `${encodeURIComponent(k)}=${encodeURIComponent(form[k])}`).join('&');
+  try {
+    const resp: any = await fetch(url, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      body,
+    });
+    if (!resp || !resp.ok) return null;
+    const text = await resp.text();
+    return JSON.parse(text);
+  } catch { return null; }
+}
+
 /** 跟随 3xx 跳转直到拿到音频直链（部分站点的 .php 播放接口会 302 到 CDN mp3） */
 async function followToAudio(site: Site, startUrl: string, referer: string): Promise<string | null> {
   let cur = startUrl;
   let refreshed = false;
   for (let hop = 0; hop < 4; hop++) {
     if (isAudioUrl(cur)) return cur;
-    await ensureCookies(site);
+    const sameHost = hostOf(cur) === hostOf(site.home);
+    if (sameHost) await ensureCookies(site);
     const headers: Record<string, string> = {
       ...BASE_HEADERS,
       'Referer': referer,
       // 插件运行时支持该控制头：不自动跟 302，方便拿到 Location 本身当直链
       'X-Fetch-No-Redirect': '1',
     };
-    const ck = cookieHeader(site.id);
-    if (ck) headers['Cookie'] = ck;
+    if (sameHost) {
+      const ck = cookieHeader(site.id);
+      if (ck) headers['Cookie'] = ck;
+    }
     let resp: any;
     try {
       resp = await fetch(cur, { headers });
     } catch {
       return null;
     }
-    saveSetCookies(site.id, resp);
+    if (sameHost) saveSetCookies(site.id, resp);
 
     // Cookie 失效被拒：重取一次首页 Cookie 再试
-    if ((resp.status === 401 || resp.status === 403) && !refreshed) {
+    if (sameHost && (resp.status === 401 || resp.status === 403) && !refreshed) {
       refreshed = true;
       await refreshCookies(site);
       continue;
@@ -386,6 +482,80 @@ async function resolveHtmlPlayUrl(site: Site, song: AggSong): Promise<string> {
   return song.url;
 }
 
+/** 取详情页 HTML；needCookie 时先取首页会话 Cookie，401/403 时重取一次 Cookie 再试 */
+async function fetchDetailHtml(site: Site, url: string, needCookie: boolean): Promise<string> {
+  if (needCookie) await ensureCookies(site);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp: any = await fetch(url, {
+        headers: withCookie(site, { Referer: site.home.replace(/\/$/, '') + '/' }),
+      });
+      saveSetCookies(site.id, resp);
+      if (resp && resp.ok) return await resp.text();
+      if (resp && (resp.status === 401 || resp.status === 403) && attempt === 0) {
+        await refreshCookies(site);
+        continue;
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+/** 歌曲海：详情页（需会话 Cookie）取 play_id/mp3_id → POST /api/music 得酷我直链 */
+async function resolveGequhai(site: Site, song: AggSong): Promise<string> {
+  const html = await fetchDetailHtml(site, song.url, true);
+  if (!html) return song.url;
+  const pid = /play_id\s*=\s*'([^']+)'/.exec(html);
+  const uid = /mp3_id\s*=\s*'([^']+)'/.exec(html);
+  const typeM = /mp3_type\s*=\s*'?(\d+)/.exec(html);
+  if (!pid || !uid) return song.url;
+  const json = await postForm(absUrl(site.home, '/api/music'), {
+    id: pid[1], type: typeM ? typeM[1] : '0', uid: uid[1],
+  }, withCookie(site, {
+    Referer: song.url,
+    'X-Requested-With': 'http',
+    'X-Custom-Header': 'Key',
+    'Accept': 'application/json, text/javascript, */*; q=0.01',
+  }));
+  const raw = json && json.code === 200 && json.data && typeof json.data.url === 'string'
+    ? String(json.data.url) : '';
+  if (!raw) return song.url;
+  const url = raw.replace(/\\\//g, '/');
+  if (isAudioUrl(url)) return url;
+  return (await followToAudio(site, url, song.url)) || song.url;
+}
+
+/** 放屁网 / 歌曲宝：详情页取 play_id（appData 里 \u0022 转义的 JSON）→ POST /member/common-play-url */
+async function resolveFpTemplate(site: Site, song: AggSong): Promise<string> {
+  const html = await fetchDetailHtml(site, song.url, false);
+  if (!html) return song.url;
+  let pid = '';
+  let m = /"play_id"\s*:\s*"([^"]+)"/.exec(html);
+  if (m) pid = m[1];
+  if (!pid) {
+    m = /play_id\\u0022\s*:\s*\\u0022([^"\\]+)\\u0022/.exec(html);
+    if (m) pid = m[1];
+  }
+  if (!pid) return song.url;
+  const json = await postForm(absUrl(site.home, '/member/common-play-url'), {
+    id: pid, purpose: 'play',
+  }, withCookie(site, {
+    Referer: song.url,
+    'X-Requested-With': 'XMLHttpRequest',
+    'Accept': 'application/json, text/javascript, */*; q=0.01',
+  }));
+  const raw = json && json.code === 1 && json.data && typeof json.data.url === 'string'
+    ? String(json.data.url) : '';
+  if (!raw) return song.url;
+  const url = raw.replace(/\\\//g, '/');
+  if (isAudioUrl(url)) return url;
+  // is_white_url: true 时返回 antiserver.kuwo.cn/anti.s?...，还要再 302 一次才到 mp3
+  return (await followToAudio(site, url, song.url)) || song.url;
+}
+
 /** 从详情页解析真实音频直链（试听/下载前调用）；已是直链则原样返回 */
 export async function resolvePlayUrl(song: AggSong): Promise<string> {
   if (isAudioUrl(song.url)) return song.url;
@@ -401,5 +571,7 @@ export async function resolvePlayUrl(song: AggSong): Promise<string> {
     const found = pickAudioUrl(preferred) || pickAudioUrl(json);
     return found ? (absUrl(site.home, found) || song.url) : song.url;
   }
+  if (site.id === 'gequhai') return resolveGequhai(site, song);
+  if (site.id === 'fangpiw' || site.id === 'gequbao') return resolveFpTemplate(site, song);
   return resolveHtmlPlayUrl(site, song);
 }

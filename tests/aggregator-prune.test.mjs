@@ -127,12 +127,13 @@ test('5song：首页取 Cookie，详情页 APlayer 地址 302 拿音频直链', 
   }
 });
 
-test('旧版默认站点表迁移：去掉不能试听/下载的站，只留 5song 与用户自建站', async () => {
+test('旧版默认站点表迁移：去掉不能试听/下载的站，补回新增默认站并保留用户自建站', async () => {
   const data = globalThis.songloft.storage._data;
   const prevSites = data.get('sites');
   const prevVer = data.get('sites_version');
   const legacy = [
     { id: '5song', name: '5song无损', home: 'https://www.5song.xyz', search: 'https://www.5song.xyz/search.html?keyword={q}', kind: 'html', enabled: true },
+    { id: 'gequhai', name: '歌曲海', home: 'https://www.gequhai.com', search: 'https://www.gequhai.com/search?s={q}', kind: 'html', enabled: true },
     { id: '1mp3', name: '音乐岛', home: 'https://www.1mp3.top', search: 'https://www.1mp3.top/search?keyword={q}', kind: 'html', enabled: true },
     { id: '23ape', name: '23APE', home: 'http://www.23ape.net', search: 'http://www.23ape.net/search.html?keyword={q}', kind: 'html', enabled: false },
     { id: 'radio5', name: '瑞丢收音机', home: 'https://radio5.cn', search: 'https://radio5.cn/search?q={q}', kind: 'web', enabled: true },
@@ -141,10 +142,13 @@ test('旧版默认站点表迁移：去掉不能试听/下载的站，只留 5so
   resetStorage(data, legacy, null);
   try {
     const sites = await sitesMod.getSites();
-    assert.deepEqual(sites.map(function (s) { return s.id; }), ['5song', 'mycustom']);
-    assert.equal(data.get('sites_version'), 2);
+    // 已有 gequhai 不重复补；缺失的 fangpiw / gequbao 自动补上；旧失效站与 web 站被移除
+    assert.deepEqual(sites.map(function (s) { return s.id; }), ['5song', 'gequhai', 'mycustom', 'fangpiw', 'gequbao']);
+    assert.equal(data.get('sites_version'), 3);
     const again = await sitesMod.getSites();
-    assert.equal(again.length, 2);
+    assert.equal(again.length, 5);
+    // 默认站里不再出现 xzmp3（只有歌词，不能试听）
+    assert.equal(sites.some(function (s) { return s.id === 'xzmp3'; }), false);
   } finally {
     data.delete('sites');
     data.delete('sites_version');
